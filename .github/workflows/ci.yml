@@ -1,0 +1,23 @@
+name: ci
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy && pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Rust tests (debug build, which also catches number overflow)
+        run: rustup update stable && cargo test --manifest-path core/Cargo.toml
+      - run: cargo build --release --manifest-path core/Cargo.toml
+      - run: ./core/target/release/cbench 4 200
+      - run: python tests/test_czero.py
