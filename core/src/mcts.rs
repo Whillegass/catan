@@ -55,8 +55,9 @@ pub struct PoolConfig {
     pub seed: u64,
 }
 
-/// Seats' kinds [4], winner (4 = undecided), turns, players, points [4], choices made.
-pub const RESULT_LEN: usize = 12;
+/// Seats' kinds [4], winner (4 = undecided), turns, players, points [4], choices made,
+/// and the slot that played it.
+pub const RESULT_LEN: usize = 13;
 
 struct Node {
     edge_start: u32,
@@ -114,6 +115,7 @@ struct Step {
 }
 
 struct Slot {
+    id: u32,
     state: State,
     chance: Chance,
     tree: Tree,
@@ -154,10 +156,11 @@ fn new_game(cfg: &PoolConfig, seed: u64) -> (State, Chance) {
 }
 
 impl Slot {
-    fn new(cfg: &PoolConfig, seed: u64, active: bool) -> Slot {
+    fn new(cfg: &PoolConfig, id: usize, seed: u64, active: bool) -> Slot {
         let mut rng = Rng::new(seed);
         let (state, chance) = new_game(cfg, rng.next_u64());
         let mut s = Slot {
+            id: id as u32,
             state,
             chance,
             tree: Tree::default(),
@@ -439,7 +442,8 @@ impl Slot {
             r[p] = if p < np { self.kinds[p] as i32 } else { -1 };
             r[7 + p] = if p < np { s.points(p) as i32 } else { 0 };
         }
-        (r[4], r[5], r[6], r[11]) = (s.winner as i32, s.turn as i32, np as i32, self.choices as i32);
+        (r[4], r[5], r[6]) = (s.winner as i32, s.turn as i32, np as i32);
+        (r[11], r[12]) = (self.choices as i32, self.id as i32);
         self.out_results.push(r);
         let k = started.fetch_add(1, Ordering::SeqCst);
         if cfg.max_games > 0 && k >= cfg.max_games as u64 {
@@ -515,7 +519,7 @@ impl Pool {
         let slots = (0..g)
             .map(|i| {
                 let seed = cfg.seed.wrapping_mul(6364136223846793005).wrapping_add(i as u64 * 0x9E37_79B9 + 1);
-                Slot::new(&cfg, seed, active(i))
+                Slot::new(&cfg, i, seed, active(i))
             })
             .collect();
         Pool {
