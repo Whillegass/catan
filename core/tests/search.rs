@@ -8,7 +8,7 @@ use ccore::rng::Rng;
 fn config() -> PoolConfig {
     PoolConfig {
         n_games: 1, players: 2, target: 10, max_turns: 300, offers: 2, sims: 200, fast_sims: 0, full_frac: 1.0,
-        cpuct: 1.0, fpu_reduction: 0.1, dirichlet_eps: 0.0, dirichlet_total: 10.0, temp_moves: 0, q_mix: 0.0,
+        cpuct: 1.0, fpu_reduction: 0.1, dirichlet_eps: 0.0, dirichlet_total: 10.0, temp_moves: 0, q_mix: 0.0, bot_random: 0.0,
         max_games: 0, record_samples: 0, auto_play: 0, n_threads: 1, reuse_evals: 1, seed: 1,
     }
 }
@@ -89,6 +89,24 @@ fn search_does_not_peek() {
         checked += 1;
     }
     assert_eq!(checked, 6);
+}
+
+/// Bots can be learned from too: one chosen legal move per lesson.
+#[test]
+fn lessons_from_bots() {
+    let mut pool = Pool::new(PoolConfig { n_games: 4, max_games: 4, auto_play: 1, record_samples: 1, bot_random: 0.1, ..config() });
+    for g in 0..4 {
+        pool.set_game(g, g as u64, [KIND_GREEDY; 4]);
+    }
+    run(&mut pool);
+    let k = pool.num_samples();
+    assert!(k > 200);
+    let (mut e, mut p, mut z) = (vec![0.0; k * ENC_LEN], vec![0.0; k * N_ACTIONS], vec![0.0; k * PLAYERS]);
+    pool.take_samples(&mut e, &mut p, &mut z, k);
+    for pi in p.chunks(N_ACTIONS) {
+        assert_eq!(pi.iter().filter(|&&x| x == 1.0).count(), 1);
+        assert!(pi.iter().filter(|&&x| x == 0.0).count() >= 1);
+    }
 }
 
 /// Same players and seeds give the same games, however many threads run them, and samples are sane.

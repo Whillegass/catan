@@ -26,6 +26,9 @@ COMMON = dict(
     games_per_pool=256,
     n_pools=2,
     threads=0,  # 0 = all CPU cores
+    # lessons from the greedy bot before self-play starts; 0 = learn from nothing
+    bot_positions=300_000,
+    bot_passes=3.0,  # times each is trained on
     # learning
     samples_per_iter=16_000,
     batch_size=256,

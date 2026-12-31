@@ -29,7 +29,8 @@ RULES.md   The exact rules played and where they come from
   and rolls new dice. Choices are averaged over all the deals and rolls that the player choosing can't
   tell apart, so the search can't act on cards it shouldn't see. The tests swap hidden cards and check
   that nothing changes.
-* **Training.** A quarter of the moves get a full search and are learned from. The rest get a quick one,
+* **Training.** A new network first learns from games of the hand-written `greedy` player, which takes
+  a minute or so (`bot_positions=0` starts from nothing instead). After that it only plays itself. A quarter of the moves get a full search and are learned from. The rest get a quick one,
   to finish more games. The win target mixes in some of the search's own estimate, because one game's
   result depends a lot on the dice.
 
@@ -48,6 +49,9 @@ python3 -m venv .venv && .venv/bin/pip install numpy torch
 ```bash
 caffeinate -is .venv/bin/python -m czero.train --preset 2p     # Ctrl-C to stop, rerun to resume
 ```
+
+In a short test, starting from nothing levelled off near 18% wins against `greedy`. Learning from its
+games first gave 45% within a minute, and about four more minutes of self-play took that to about 60%.
 
 Presets: `2p-quick` (a few minutes, to check that it learns), `2p`, `3p`, `4p` and `mixed`. Change a
 setting with `--set key=value`; [czero/config.py](czero/config.py) lists them. `--hours 8` stops cleanly

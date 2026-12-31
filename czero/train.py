@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from .config import ARCH_KEYS, load_config, pool_settings
-from .core import BOT_KINDS, UNDECIDED, Pool
+from .core import BOT_KINDS, PLAYERS, UNDECIDED, Pool
 from .model import TorchEvaluator, build_model, load_checkpoint, load_model, pick_device, save_checkpoint, use_amp
 from .replay import Replay
 from .search import Timing, drive, match
@@ -65,7 +65,7 @@ def evaluate(model, cfg, device, it, run_dir) -> dict:
         rivals = [(f"vs_{b}", [ev], BOT_KINDS[b]) for b in filter(None, cfg["eval_bots"].split(","))]
         past = (it - cfg["eval_vs_past"]) // cfg["keep_every"] * cfg["keep_every"]
         old = run_dir / f"ckpt_{past:05d}.pt"
-        if cfg["eval_vs_past"] and past > 0 and old.exists():
+        if cfg["eval_vs_past"] and 0 <= past < it and old.exists():
             rivals.append(("vs_past", [ev, TorchEvaluator(load_model(old, device)[0], device, use_amp(cfg, device))], 1))
             out["past_iter"] = past
         for name, evs, kind in rivals:
@@ -75,6 +75,33 @@ def evaluate(model, cfg, device, it, run_dir) -> dict:
             if players == (cfg["players"] or 4):  # a mixed run logs its 4-player scores
                 out[name], out[name + "_err"], out["fair"] = r["score"], r["error"], r["fair"]
     return out
+
+
+def learn_from_bot(model, opt, cfg, device, rng) -> dict:
+    """Teach a new network to play like the greedy bot and to judge the bot's games.
+
+    Random play takes about 300 turns to finish a game and shows little about good moves, so
+    starting from bot games saves hours. The positions come from many games (about 15 from each),
+    in which one move in ten is random for variety."""
+    kw = {k: cfg[k] for k in ("players", "target", "max_turns", "offers")}
+    replay, began = Replay(cfg["bot_positions"]), time.time()
+    pool = Pool(**kw, n_threads=cfg["threads"], n_games=512, record_samples=1, full_frac=0.07, bot_random=0.1,
+                max_games=512, seed=cfg["seed"] + 77)
+    seed = cfg["seed"] * 1_000_003 + 10**9
+    while replay.size < replay.cap:
+        for g in range(512):
+            pool.set_game(g, seed + g, [BOT_KINDS["greedy"]] * PLAYERS)
+        seed += 512
+        pool.select()
+        replay.add(*pool.take_samples())
+        pool.take_results()
+    steps = int(cfg["bot_positions"] * cfg["bot_passes"] / cfg["batch_size"])
+    for g in opt.param_groups:
+        g["lr"] = cfg["lr"]
+    loss = train_steps(model, opt, replay, cfg, steps, device, rng)
+    print(f"learned from {replay.size} positions of bot games in {time.time() - began:.0f}s; "
+          + ", ".join(f"{k} {v:.3f}" for k, v in loss.items()), flush=True)
+    return loss
 
 
 def selfplay_pools(cfg, it):
@@ -132,6 +159,11 @@ def main(argv=None):
     size = sum(p.numel() for p in model.parameters())
     print(f"{device}, {cfg['players'] or '2 to 4'} players, network {cfg['blocks']}x{cfg['channels']} ({size / 1e6:.2f}M), "
           f"{cfg['n_pools']}x{cfg['games_per_pool']} games, {cfg['sims']}/{cfg['fast_sims']} simulations", flush=True)
+
+    if cfg["bot_positions"] and not (ck or init):
+        learn_from_bot(model, opt, cfg, device, rng)
+        save_checkpoint(run_dir / "ckpt_00000.pt", model, None, cfg, state)
+        evaluate(model, cfg, device, 0, run_dir)
 
     metrics = run_dir / "metrics.csv"
     new_file = not metrics.exists()

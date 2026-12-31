@@ -43,6 +43,9 @@ pub struct PoolConfig {
     pub temp_moves: u32,
     /// Weight of the search's own estimate (against the game's result) in the value target.
     pub q_mix: f32,
+    /// Share of a bot's moves played at random instead, for variety in lessons from bots. Its own
+    /// choice is what gets recorded.
+    pub bot_random: f32,
     /// Stop after this many games (0 = run forever, i.e. self-play).
     pub max_games: u32,
     pub record_samples: u32,
@@ -63,8 +66,6 @@ struct Node {
     edge_start: u32,
     edge_count: u16,
     n: u32,
-    /// Priors include exploration noise, so they can't be reused.
-    noisy: bool,
     /// The network's chance of winning for each seat.
     value: [f32; PLAYERS],
 }
@@ -72,7 +73,10 @@ struct Node {
 #[derive(Clone, Copy)]
 struct Edge {
     action: u16,
+    /// The network's share, with exploration noise mixed in at the root.
     prior: f32,
+    /// The network's share as it gave it.
+    clean: f32,
     n: u32,
     /// Sum of win chances for the player who acts at the parent node.
     w: f32,
@@ -114,6 +118,15 @@ struct Step {
     actor: u8,
 }
 
+/// A recorded choice, waiting for the game to end.
+struct Lesson {
+    enc: Vec<f32>,
+    pi: Vec<f32>,
+    actor: u8,
+    /// The search's estimate of each seat's win chance; bots have none.
+    estimate: Option<[f32; PLAYERS]>,
+}
+
 struct Slot {
     id: u32,
     state: State,
@@ -133,7 +146,7 @@ struct Slot {
     ready: bool,
     active: bool,
     choices: u32,
-    history: Vec<(Vec<f32>, Vec<f32>, u8, [f32; PLAYERS])>,
+    history: Vec<Lesson>,
     out_samples: Vec<Sample>,
     out_results: Vec<[i32; RESULT_LEN]>,
     moves_played: u64,
@@ -231,7 +244,7 @@ impl Slot {
             }
             let kind = self.kinds[self.state.actor as usize];
             if kind >= 100 {
-                let a = bot::bot_move(kind, &self.state, &mut self.rng);
+                let a = self.bot_choice(cfg, kind);
                 self.play(cfg, a);
                 continue;
             }
@@ -262,6 +275,30 @@ impl Slot {
                 return (true, kind);
             }
         }
+    }
+
+    fn bot_choice(&mut self, cfg: &PoolConfig, kind: u8) -> u16 {
+        let a = bot::bot_move(kind, &self.state, &mut self.rng);
+        if cfg.record_samples == 0 && cfg.bot_random <= 0.0 {
+            return a;
+        }
+        self.state.legal(&mut self.legal);
+        if self.legal.len() == 1 {
+            return a;
+        }
+        if cfg.record_samples != 0 && self.full {
+            let mut pi = vec![-1.0; N_ACTIONS];
+            self.legal.iter().for_each(|&x| pi[x as usize] = 0.0);
+            pi[a as usize] = 1.0;
+            self.record(pi, None);
+        }
+        if self.rng.f64() < cfg.bot_random as f64 { self.legal[self.rng.below(self.legal.len())] } else { a }
+    }
+
+    fn record(&mut self, pi: Vec<f32>, estimate: Option<[f32; PLAYERS]>) {
+        let mut enc = vec![0.0; ENC_LEN];
+        self.state.encode(&mut enc);
+        self.history.push(Lesson { enc, pi, actor: self.state.actor, estimate });
     }
 
     /// One simulation. Returns true if it reached a new position (now in `leaf`), or false if it
@@ -345,15 +382,12 @@ impl Slot {
         }
         let Some(&i) = self.prev.index.get(&self.leaf_key) else { return false };
         let node = &self.prev.nodes[i as usize];
-        if node.noisy {
-            return false;
-        }
         let v = node.value;
         self.legal.clear();
         self.priors.clear();
         for e in self.prev.edges_of(i as usize) {
             self.legal.push(e.action);
-            self.priors.push(e.prior);
+            self.priors.push(e.clean);
         }
         self.expand(cfg, v);
         true
@@ -361,19 +395,18 @@ impl Slot {
 
     /// Add `leaf` to the tree with the moves in `legal` and their `priors`, then pass `v` up.
     fn expand(&mut self, cfg: &PoolConfig, v: [f32; PLAYERS]) {
-        let noisy = self.tree.nodes.is_empty() && cfg.dirichlet_eps > 0.0 && self.full;
-        if noisy {
+        let start = self.tree.edges.len();
+        self.tree.edges.extend(self.legal.iter().zip(&self.priors).map(|(&action, &prior)| Edge { action, prior, clean: prior, n: 0, w: 0.0 }));
+        if self.tree.nodes.is_empty() && cfg.dirichlet_eps > 0.0 && self.full {
             let k = self.legal.len();
             let alpha = (cfg.dirichlet_total as f64 / k as f64).max(0.01);
             self.rng.dirichlet(alpha, k, &mut self.noise);
-            for (p, z) in self.priors.iter_mut().zip(&self.noise) {
-                *p = (1.0 - cfg.dirichlet_eps) * *p + cfg.dirichlet_eps * z;
+            for (e, z) in self.tree.edges.iter_mut().zip(&self.noise) {
+                e.prior = (1.0 - cfg.dirichlet_eps) * e.clean + cfg.dirichlet_eps * z;
             }
         }
-        let start = self.tree.edges.len() as u32;
-        self.tree.edges.extend(self.legal.iter().zip(&self.priors).map(|(&action, &prior)| Edge { action, prior, n: 0, w: 0.0 }));
         self.tree.index.insert(self.leaf_key, self.tree.nodes.len() as u32);
-        self.tree.nodes.push(Node { edge_start: start, edge_count: self.legal.len() as u16, n: 1, noisy, value: v });
+        self.tree.nodes.push(Node { edge_start: start as u32, edge_count: self.legal.len() as u16, n: 1, value: v });
         self.backup(&v);
     }
 
@@ -397,8 +430,6 @@ impl Slot {
             for e in edges {
                 pi[e.action as usize] = share(e);
             }
-            let mut enc = vec![0.0; ENC_LEN];
-            self.state.encode(&mut enc);
             // The search's estimate for the player to act; the others share the rest in the
             // proportions the network gave them.
             let me = self.state.actor as usize;
@@ -412,7 +443,7 @@ impl Slot {
                 _ if rest > 1e-6 => (1.0 - q) * net[p] / rest,
                 _ => (1.0 - q) / (np - 1) as f32,
             });
-            self.history.push((enc, pi, me as u8, est));
+            self.record(pi, Some(est));
         }
         self.choices += 1;
         a
@@ -430,12 +461,16 @@ impl Slot {
     fn finish_game(&mut self, cfg: &PoolConfig, started: &AtomicU64) {
         let s = &self.state;
         let (np, won) = (s.np(), result(s));
-        for (enc, pi, me, est) in self.history.drain(..) {
+        for l in self.history.drain(..) {
             let z = std::array::from_fn(|k| {
-                let p = (me as usize + k) % np;
-                if k < np { (1.0 - cfg.q_mix) * won[p] + cfg.q_mix * est[p] } else { 0.0 }
+                let p = (l.actor as usize + k) % np;
+                match l.estimate {
+                    _ if k >= np => 0.0,
+                    Some(e) => (1.0 - cfg.q_mix) * won[p] + cfg.q_mix * e[p],
+                    None => won[p],
+                }
             });
-            self.out_samples.push(Sample { enc, pi, z });
+            self.out_samples.push(Sample { enc: l.enc, pi: l.pi, z });
         }
         let mut r = [0; RESULT_LEN];
         for p in 0..PLAYERS {
@@ -606,6 +641,7 @@ impl Pool {
         let cfg = self.cfg;
         let (state, chance) = new_game(&cfg, seed);
         self.slots[g].kinds = kinds;
+        self.slots[g].active = true;
         self.slots[g].start(&cfg, state, chance);
     }
 

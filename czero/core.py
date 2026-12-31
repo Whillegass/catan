@@ -47,6 +47,7 @@ class PoolConfig(C.Structure):
         ("dirichlet_total", C.c_float),
         ("temp_moves", C.c_uint32),
         ("q_mix", C.c_float),
+        ("bot_random", C.c_float),
         ("max_games", C.c_uint32),
         ("record_samples", C.c_uint32),
         ("auto_play", C.c_uint32),
@@ -157,7 +158,7 @@ class Pool:
 
     def __init__(self, **kw):
         base = dict(n_games=1, players=2, target=10, max_turns=300, offers=2, sims=100, fast_sims=0, full_frac=1.0,
-                    cpuct=1.0, fpu_reduction=0.1, dirichlet_eps=0.0, dirichlet_total=10.0, temp_moves=0, q_mix=0.0,
+                    cpuct=1.0, fpu_reduction=0.1, dirichlet_eps=0.0, dirichlet_total=10.0, temp_moves=0, q_mix=0.0, bot_random=0.0,
                     max_games=0, record_samples=0, auto_play=1, n_threads=os.cpu_count() or 1, reuse_evals=1, seed=0)
         unknown = set(kw) - set(base)
         if unknown:

@@ -116,7 +116,7 @@ def test_replay_keeps_the_newest(tmp):
 def test_learns_and_resumes(tmp):
     small = [f"{k}={v}" for k, v in dict(blocks=1, channels=16, sims=8, fast_sims=4, games_per_pool=16, samples_per_iter=400,
                                          min_buffer=300, buffer_size=3000, max_turns=60, keep_every=1, eval_every=2,
-                                         eval_boards=3, eval_sims=4, eval_vs_past=1, flat_evals=1, flat_margin=1.0,
+                                         eval_boards=3, eval_sims=4, eval_vs_past=1, flat_evals=1, flat_margin=1.0, bot_positions=2000,
                                          buffer_save_every=1).items()]
     args = ["--preset", "2p-quick", "--runs-dir", str(tmp), "--run", "t", "--device", "cpu"]
     args += [x for s in small for x in ("--set", s)]
