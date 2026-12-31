@@ -1,0 +1,20 @@
+[package]
+name = "ccore"
+version = "0.1.0"
+edition = "2021"
+description = "Catan rules + batched information-set MCTS, exposed through a plain C ABI (no dependencies)"
+
+[lib]
+name = "ccore"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "cbench"
+path = "src/bin/cbench.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
