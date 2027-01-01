@@ -55,13 +55,20 @@ games first gave 45% within a minute, and about four more minutes of self-play t
 
 Presets: `2p-quick` (a few minutes, to check that it learns), `2p`, `3p`, `4p` and `mixed`. Change a
 setting with `--set key=value`; [czero/config.py](czero/config.py) lists them. `--hours 8` stops cleanly
-after that long. To start a 3-player run from a 2-player network:
+after that long. To start a 4-player run from a 2-player network:
 
 ```bash
-.venv/bin/python -m czero.train --preset 3p --init runs/2p/latest.pt
+.venv/bin/python -m czero.train --preset 4p --init runs/2p/latest.pt
 ```
 
-Progress goes to `runs/<run>/metrics.csv`. When scores against older versions stay flat, the learning
+This beats starting afresh: with a small search, a trained 2-player network already won 34% ± 2% of 400 games
+against three `greedy` players (even is 25%), and a new network taught by 4-player bot games won 23% ± 2%.
+The `3p` and `4p` presets trade only with the bank and harbors; add offers between players with
+`--set offers=2`.
+
+Progress goes to `runs/<run>/metrics.csv`. If `value_loss` falls well below
+`value_loss_new` (the same loss on games not studied yet), the network is learning results by heart
+instead of learning to judge positions. Lower `train_ratio` or `value_weight` if so. When scores against older versions stay flat, the learning
 rate is cut to a third and the network from before the cut is kept (`auto_lr=0` turns this off).
 
 ## Scoring

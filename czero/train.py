@@ -24,7 +24,8 @@ from .search import Timing, drive, match
 
 FIELDS = ["iteration", "time", "games", "samples", "buffer", "gen_sec", "train_sec", "moves_per_sec", "turns",
           "first_seat_win", "undecided", "lr", "steps", "policy_loss", "policy_kl", "value_loss",
-          "vs_greedy", "vs_greedy_err", "vs_random", "vs_random_err", "vs_past", "vs_past_err", "past_iter"]
+          "vs_greedy", "vs_greedy_err", "vs_random", "vs_random_err", "vs_past", "vs_past_err", "past_iter",
+          "policy_loss_new", "value_loss_new"]
 
 
 def losses(model, x, pi, z):
@@ -46,13 +47,25 @@ def train_steps(model, opt, replay, cfg, steps, device, rng) -> dict:
         x, pi, z = (torch.from_numpy(a).to(device) for a in replay.sample(cfg["batch_size"], rng))
         policy, value, entropy = losses(model, x, pi, z)
         opt.zero_grad(set_to_none=True)
-        (policy + value).backward()
+        (policy + cfg["value_weight"] * value).backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
         opt.step()
         tot += torch.stack([policy, value, entropy]).detach()
     p, v, e = (tot / max(steps, 1)).tolist()
     # policy_kl: how far the network is from the search's choices
     return dict(policy_loss=p, value_loss=v, policy_kl=p - e)
+
+
+@torch.no_grad()
+def losses_on_new(model, batch, device, rng, k=4096) -> dict:
+    """Losses on positions the network hasn't studied yet. If value_loss falls well below
+    value_loss_new, it is learning results by heart."""
+    i = rng.choice(len(batch[0]), min(k, len(batch[0])), replace=False)
+    parts = np.array_split(i, max(len(i) // 1024, 1))
+    sums = sum(torch.stack(losses(model, *(torch.from_numpy(a[j].astype(np.float32)).to(device) for a in batch))[:2]) * len(j)
+               for j in parts)
+    p, v = (sums / len(i)).tolist()
+    return dict(policy_loss_new=p, value_loss_new=v)
 
 
 def evaluate(model, cfg, device, it, run_dir) -> dict:
@@ -183,11 +196,10 @@ def main(argv=None):
                 t0, tm, moves = time.time(), Timing(), -sum(p.stats()["moves"] for p in pools)
                 drive(pools, [evaluator], stop=lambda: sum(p.num_samples() for p in pools) >= cfg["samples_per_iter"], timing=tm)
                 moves += sum(p.stats()["moves"] for p in pools)
-                new = 0
-                for p in pools:
-                    batch = p.take_samples()
-                    replay.add(*batch)
-                    new += len(batch[0])
+                batch = [np.concatenate(a) for a in zip(*(p.take_samples() for p in pools))]
+                new = len(batch[0])
+                fresh = losses_on_new(model, batch, device, rng)
+                replay.add(*batch)
                 res = np.concatenate([p.take_results() for p in pools])
                 gen = time.time() - t0
                 state["games"] += len(res)
@@ -199,7 +211,7 @@ def main(argv=None):
                     steps = math.ceil(new * cfg["train_ratio"] / cfg["batch_size"])
                     for g in opt.param_groups:
                         g["lr"] = state["lr"]
-                    loss = train_steps(model, opt, replay, cfg, steps, device, rng)
+                    loss = train_steps(model, opt, replay, cfg, steps, device, rng) | fresh
                     for p in pools:
                         p.forget_evals()
                 train = time.time() - t1

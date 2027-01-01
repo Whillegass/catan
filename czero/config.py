@@ -34,7 +34,10 @@ COMMON = dict(
     batch_size=256,
     buffer_size=300_000,  # about 4.7 KB per position
     min_buffer=16_000,
-    train_ratio=4.0,  # each new position is trained on about this many times
+    # Positions of one game all share its result, so a network that studies them often learns the results
+    # by heart. These two keep that in check; watch value_loss_new against value_loss.
+    train_ratio=1.5,  # each new position is trained on about this many times
+    value_weight=0.25,  # weight of the win chance in the loss; the moves count 1
     lr=1e-3,
     auto_lr=1,  # cut lr to a third when the last `flat_evals` scores against older versions go flat
     min_lr=1e-4,
@@ -60,8 +63,9 @@ PRESETS = {
     "2p-quick": dict(blocks=3, channels=48, sims=48, fast_sims=12, games_per_pool=128, samples_per_iter=6_000,
                      min_buffer=6_000, buffer_size=60_000, eval_boards=50, eval_sims=32, eval_vs_past=0),
     "2p": dict(),
-    "3p": dict(players=3, eval_boards=40),
-    "4p": dict(players=4, eval_boards=30),
+    # Bank and harbor trades only at first. Add offers between players later with `--set offers=2`.
+    "3p": dict(players=3, offers=0, eval_boards=60, flat_margin=0.025),
+    "4p": dict(players=4, offers=0, eval_boards=50, flat_margin=0.02),
     "mixed": dict(players=0),
 }
 
