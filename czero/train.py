@@ -17,8 +17,8 @@ import torch
 import torch.nn.functional as F
 
 from .config import ARCH_KEYS, load_config, pool_settings
-from .core import BOT_KINDS, PLAYERS, UNDECIDED, Pool
-from .model import TorchEvaluator, build_model, load_checkpoint, load_model, pick_device, save_checkpoint, use_amp
+from .core import BOT_KINDS, PLAYERS, SPECS, UNDECIDED, Pool
+from .model import TorchEvaluator, borrow, build_model, load_checkpoint, load_model, pick_device, save_checkpoint, use_amp
 from .replay import Replay
 from .search import Timing, drive, match
 
@@ -96,8 +96,8 @@ def learn_from_bot(model, opt, cfg, device, rng) -> dict:
     Random play takes about 300 turns to finish a game and shows little about good moves, so
     starting from bot games saves hours. The positions come from many games (about 15 from each),
     in which one move in ten is random for variety."""
-    kw = {k: cfg[k] for k in ("players", "target", "max_turns", "offers")}
-    replay, began = Replay(cfg["bot_positions"]), time.time()
+    kw = {k: cfg[k] for k in ("game", "players", "target", "max_turns", "offers")}
+    replay, began = Replay(cfg["bot_positions"], SPECS[cfg["game"]]), time.time()
     pool = Pool(**kw, n_threads=cfg["threads"], n_games=512, record_samples=1, full_frac=0.07, bot_random=0.1,
                 max_games=512, seed=cfg["seed"] + 77)
     seed = cfg["seed"] * 1_000_003 + 10**9
@@ -145,6 +145,9 @@ def main(argv=None):
     ck = load_checkpoint(latest, device) if latest.exists() else None
     if ck:  # resume with the run's own settings; only keys given now change
         asked_cfg = cfg
+        ck["cfg"].setdefault("game", "base")  # from before there was a choice
+        if ck["cfg"]["game"] != cfg["game"]:
+            raise SystemExit(f"{latest} plays another game; use another --run name")
         cfg = {**cfg, **{k: v for k, v in ck["cfg"].items() if k in cfg and k != "threads"}}
         for k in asked:
             if k in ARCH_KEYS and asked_cfg[k] != cfg[k]:
@@ -161,8 +164,11 @@ def main(argv=None):
     rng = np.random.default_rng(cfg["seed"] + state["iteration"])
     model = build_model(cfg).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=state["lr"], weight_decay=cfg["weight_decay"])
-    replay = Replay(cfg["buffer_size"])
-    if ck or init:
+    replay = Replay(cfg["buffer_size"], SPECS[cfg["game"]])
+    if init and init["cfg"].get("game", "base") != cfg["game"]:
+        print(f"borrowed {borrow(model, init['model']) / 1e6:.2f}M weights from the other game's network")
+        init = None  # it still has to learn the rest from the bot
+    elif ck or init:
         model.load_state_dict((ck or init)["model"])
     if ck:
         opt.load_state_dict(ck["opt"])
@@ -170,7 +176,7 @@ def main(argv=None):
               f"{replay.size if replay.load(run_dir) else 0} positions restored")
     (run_dir / "config.json").write_text(json.dumps(cfg, indent=2))
     size = sum(p.numel() for p in model.parameters())
-    print(f"{device}, {cfg['players'] or '2 to 4'} players, network {cfg['blocks']}x{cfg['channels']} ({size / 1e6:.2f}M), "
+    print(f"{device}, {'Cities & Knights, ' if cfg['game'] == 'ck' else ''}{cfg['players'] or '2 to 4'} players, network {cfg['blocks']}x{cfg['channels']} ({size / 1e6:.2f}M), "
           f"{cfg['n_pools']}x{cfg['games_per_pool']} games, {cfg['sims']}/{cfg['fast_sims']} simulations", flush=True)
 
     if cfg["bot_positions"] and not (ck or init):

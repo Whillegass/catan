@@ -10,17 +10,20 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .core import BOT_NAMES, GLOBAL_F, N_ACTIONS, PLAYER_F, PLAYERS, UNDECIDED, Pool
+from .core import BOT_NAMES, BY_ENC_LEN, PLAYERS, UNDECIDED, Pool
 
 
 class UniformEvaluator:
     """Knows nothing: even policy and even win chances. For tests and benchmarks."""
 
     def submit(self, x):
-        return x[:, -GLOBAL_F - PLAYERS * PLAYER_F:-GLOBAL_F].reshape(len(x), PLAYERS, -1)[:, :, 0]  # who is seated
+        s = BY_ENC_LEN[x.shape[1]]
+        seated = x[:, -s.global_f - PLAYERS * s.player_f:-s.global_f].reshape(len(x), PLAYERS, -1)[:, :, 0]
+        return seated, s.n_actions
 
-    def fetch(self, seated):
-        return np.zeros((len(seated), N_ACTIONS), np.float32), seated / seated.sum(1, keepdims=True)
+    def fetch(self, h):
+        seated, n = h
+        return np.zeros((len(seated), n), np.float32), seated / seated.sum(1, keepdims=True)
 
 
 @dataclass

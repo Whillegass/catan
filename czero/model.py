@@ -5,6 +5,8 @@ block, neighbours on the board swap information, players hear from their own pie
 way round, and the game vector gathers and spreads the overall picture. Nothing depends on where a
 tile sits in the numbering, so a turned or mirrored board gets the same answers without training on
 turned copies.
+
+Cities & Knights uses the same network with more inputs and more outputs per corner and edge.
 """
 from __future__ import annotations
 
@@ -14,10 +16,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from .core import (EDGE_F, EDGES, GLOBAL_F, N_ACTIONS, NODE_F, NODES, PLAYER_F, PLAYERS, TILE_F, TILES, topology)
-
-FIRST_OTHER = EDGES + 2 * NODES + TILES  # actions after roads, settlements, cities and robber moves
-SPLIT = [TILES * TILE_F, NODES * NODE_F, EDGES * EDGE_F, PLAYERS * PLAYER_F, GLOBAL_F]
+from .core import BASE, EDGES, NODES, PLAYERS, SPECS, TILES, Spec, topology
 
 
 class Block(nn.Module):
@@ -43,9 +42,10 @@ class Block(nn.Module):
 
 
 class CNet(nn.Module):
-    def __init__(self, blocks: int = 5, channels: int = 64):
+    def __init__(self, blocks: int = 5, channels: int = 64, spec: Spec = BASE):
         super().__init__()
-        c = channels
+        c, self.spec = channels, spec
+        self.split = [TILES * spec.tile_f, NODES * spec.node_f, EDGES * spec.edge_f, PLAYERS * spec.player_f, spec.global_f]
         tiles, edges = topology()
         tn = torch.zeros(TILES, NODES)
         for t, corners in enumerate(tiles):
@@ -56,43 +56,58 @@ class CNet(nn.Module):
         # Scaled so sums over neighbours stay near unit size.
         for name, m in dict(tn=tn / 6, nt=tn.T / 3, en=en / 2, ne=en.T / 3).items():
             self.register_buffer(name, m.contiguous(), persistent=False)
-        self.in_tile, self.in_node = nn.Linear(TILE_F, c), nn.Linear(NODE_F, c)
-        self.in_edge, self.in_player = nn.Linear(EDGE_F, c), nn.Linear(PLAYER_F, c)
-        self.in_game = nn.Linear(GLOBAL_F, c)
+        self.in_tile, self.in_node = nn.Linear(spec.tile_f, c), nn.Linear(spec.node_f, c)
+        self.in_edge, self.in_player = nn.Linear(spec.edge_f, c), nn.Linear(spec.player_f, c)
+        self.in_game = nn.Linear(spec.global_f, c)
         self.seat = nn.Parameter(torch.randn(PLAYERS, c) * 0.1)
         self.blocks = nn.ModuleList(Block(c) for _ in range(blocks))
         head = lambda n_in, n_out: nn.Sequential(nn.Linear(n_in, c), nn.ReLU(), nn.Linear(c, n_out))
-        self.p_edge, self.p_node, self.p_tile = head(c, 1), head(c, 2), head(c, 1)
-        self.p_other = head(2 * c, N_ACTIONS - FIRST_OTHER)
-        # Initial placement has outputs of its own.
-        self.setup_edge, self.setup_node = head(c, 1), head(c, 1)
+        self.p_edge, self.p_node, self.p_tile = head(c, spec.edge_actions), head(c, spec.node_actions), head(c, 1)
+        self.p_other = head(2 * c, spec.n_actions - spec.first_other)
+        # Initial placement has outputs of its own: a road, a settlement and, in Cities & Knights, a city.
+        self.placed = 1 if spec is BASE else 2
+        self.setup_edge, self.setup_node = head(c, 1), head(c, self.placed)
         self.v_head = head(2 * c, 1)
 
     def forward(self, x):
-        """Move logits [B, N_ACTIONS] and each seat's win logit [B, 4], seats counted from the
+        """Move logits [B, actions] and each seat's win logit [B, 4], seats counted from the
         player to act. Empty seats get a very low logit."""
         b = x.shape[0]
-        t, n, e, p, g = x.split(SPLIT, 1)
+        t, n, e, p, g = x.split(self.split, 1)
         t, n, e, p = t.view(b, TILES, -1), n.view(b, NODES, -1), e.view(b, EDGES, -1), p.view(b, PLAYERS, -1)
         seated = p[:, :, :1]
+        own = n[:, :, 0:4] + 2 * n[:, :, 4:8]
+        if self.spec is not BASE:
+            own = own + n[:, :, 8:12]  # knights
         a = dict(tn=self.tn, nt=self.nt, en=self.en, ne=self.ne, seated=seated, share=1 / seated.sum(1),
-                 own_n=(n[:, :, 0:4] + 2 * n[:, :, 4:8]).transpose(1, 2), own_e=e[:, :, 0:4].transpose(1, 2))
+                 own_n=own.transpose(1, 2), own_e=e[:, :, 0:4].transpose(1, 2))
         setup = g[:, 0:2].sum(1, keepdim=True)  # the two placement phases
         t, n, e, g = self.in_tile(t), self.in_node(n), self.in_edge(e), self.in_game(g)
         p = (self.in_player(p) + self.seat) * seated
         for block in self.blocks:
             t, n, e, p, g = block(t, n, e, p, g, a)
-        node = self.p_node(n)
-        road = torch.where(setup > 0, self.setup_edge(e).squeeze(-1), self.p_edge(e).squeeze(-1))
-        settle = torch.where(setup > 0, self.setup_node(n).squeeze(-1), node[:, :, 0])
-        policy = torch.cat([road, settle, node[:, :, 1], self.p_tile(t).squeeze(-1),
+        # Each head gives one column per kind of action; placement replaces the first ones.
+        edge, node, setup = self.p_edge(e), self.p_node(n), setup.unsqueeze(-1) > 0
+        edge = torch.cat([torch.where(setup, self.setup_edge(e), edge[:, :, :1]), edge[:, :, 1:]], 2)
+        k = self.placed
+        node = torch.cat([torch.where(setup, self.setup_node(n), node[:, :, :k]), node[:, :, k:]], 2)
+        policy = torch.cat([edge.transpose(1, 2).flatten(1), node.transpose(1, 2).flatten(1), self.p_tile(t).squeeze(-1),
                             self.p_other(torch.cat([g, p[:, 0]], 1))], 1)
         win = self.v_head(torch.cat([p, g.unsqueeze(1).expand(-1, PLAYERS, -1)], -1)).squeeze(-1)
         return policy, win.masked_fill(seated.squeeze(-1) == 0, -1e4)
 
 
 def build_model(cfg: dict) -> CNet:
-    return CNet(cfg["blocks"], cfg["channels"])
+    return CNet(cfg["blocks"], cfg["channels"], SPECS[cfg.get("game", "base")])
+
+
+def borrow(model: CNet, weights: dict) -> int:
+    """Copy the parts of another game's network that have the same shape, such as the blocks that
+    pass messages along the board. Returns how many numbers were copied."""
+    mine = model.state_dict()
+    same = {k: v for k, v in weights.items() if k in mine and mine[k].shape == v.shape}
+    model.load_state_dict({**mine, **same})
+    return sum(v.numel() for v in same.values())
 
 
 def pick_device(name: str = "auto") -> torch.device:

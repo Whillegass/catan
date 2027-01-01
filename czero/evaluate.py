@@ -28,7 +28,10 @@ def main(argv=None):
     evs = [TorchEvaluator(model, device, use_amp(cfg, device))]
     kind = BOT_KINDS.get(a.opponent)
     if kind is None:
-        evs.append(TorchEvaluator(load_model(a.opponent, device)[0], device, use_amp(cfg, device)))
+        other, theirs = load_model(a.opponent, device)
+        if theirs.get("game", "base") != cfg["game"]:
+            raise SystemExit("those two networks play different games")
+        evs.append(TorchEvaluator(other, device, use_amp(cfg, device)))
         kind = 1
     r = match(evs, 0, kind, boards=a.boards, players=a.players or cfg["players"] or 2, sims=a.sims or cfg["eval_sims"],
               seed=a.seed, **pool_settings(cfg))

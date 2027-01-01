@@ -26,7 +26,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg, device = load_config(a.preset, a.set), pick_device(a.device)
     model = build_model(cfg).to(device).eval()
-    x = np.repeat(Game(cfg["players"] or 2).encode()[None], cfg["games_per_pool"], 0)
+    x = np.repeat(Game(cfg["players"] or 2, game=cfg["game"]).encode()[None], cfg["games_per_pool"], 0)
     for amp in ([False, True] if device.type != "cpu" else [False]):
         ev = TorchEvaluator(model, device, amp)
         ev.fetch(ev.submit(x))

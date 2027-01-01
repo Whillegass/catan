@@ -10,19 +10,19 @@ import torch
 
 from czero import train
 from czero.config import load_config
-from czero.core import (BOT_KINDS, EDGE_F, EDGES, ENC_LEN, GLOBAL_F, N_ACTIONS, NODE_F, NODES, PLAYER_F, PLAYERS, TILE_F,
-                        TILES, Game, Pool, topology)
-from czero.model import FIRST_OTHER, CNet, TorchEvaluator, load_model
+from czero.core import BASE, BOT_KINDS, CK, EDGES, NODES, PLAYERS, SPECS, TILES, Game, topology
+from czero.model import CNet, TorchEvaluator, borrow, load_model
 from czero.replay import Replay
 from czero.search import UniformEvaluator, match
 
 torch.manual_seed(0)
 CPU = torch.device("cpu")
 A_OFFER = 252  # first offer to other players, see core/src/game.rs
+TARGET = {"base": 10, "ck": 13}
 
 
-def positions(players, seed=0, every=9):
-    g, out, i = Game(players, offers=2, seed=seed), [], 0
+def positions(players, seed=0, every=9, game="base"):
+    g, out, i = Game(players, TARGET[game], offers=2, seed=seed, game=game), [], 0
     while g.winner < 0:
         if i % every == 0:
             out.append((g.encode(), g.legal()))
@@ -49,57 +49,82 @@ def turned():
 
 def test_turned_board_gives_turned_answers():
     t, n, e = turned()
-    x = np.stack([p for pl in (2, 3, 4) for p, _ in positions(pl)[:12]])  # includes placement
-    cut = np.cumsum([TILES * TILE_F, NODES * NODE_F, EDGES * EDGE_F])
-    a, b, c, rest = np.split(x, cut, 1)
-    y = [np.empty_like(v).reshape(len(x), k, -1) for v, k in ((a, TILES), (b, NODES), (c, EDGES))]
-    for new, old, perm in zip(y, (a, b, c), (t, n, e)):
-        new[:, perm] = old.reshape(new.shape)
-    y = np.concatenate([v.reshape(len(x), -1) for v in y] + [rest], 1)
-    net = CNet(2, 32).eval()
-    with torch.no_grad():
-        (p, v), (q, w) = net(torch.from_numpy(x)), net(torch.from_numpy(y))
-    move = np.concatenate([e, EDGES + n, EDGES + NODES + n, EDGES + 2 * NODES + t, np.arange(FIRST_OTHER, N_ACTIONS)])
-    assert torch.allclose(p, q[:, move], atol=1e-4)
-    assert torch.allclose(v, w, atol=1e-4)
+    for s in SPECS.values():
+        games = [positions(pl, game=s.name) for pl in (2, 3, 4)]
+        x = np.stack([p for g in games for p, _ in g[:12] + g[-12:]])  # includes placement
+        cut = np.cumsum([TILES * s.tile_f, NODES * s.node_f, EDGES * s.edge_f])
+        a, b, c, rest = np.split(x, cut, 1)
+        y = [np.empty_like(v).reshape(len(x), k, -1) for v, k in ((a, TILES), (b, NODES), (c, EDGES))]
+        for new, old, perm in zip(y, (a, b, c), (t, n, e)):
+            new[:, perm] = old.reshape(new.shape)
+        y = np.concatenate([v.reshape(len(x), -1) for v in y] + [rest], 1)
+        net = CNet(2, 32, s).eval()
+        with torch.no_grad():
+            (p, v), (q, w) = net(torch.from_numpy(x)), net(torch.from_numpy(y))
+        corners = s.edge_actions * EDGES
+        move = np.concatenate([e + k * EDGES for k in range(s.edge_actions)]
+                              + [corners + n + k * NODES for k in range(s.node_actions)]
+                              + [s.first_other - TILES + t, np.arange(s.first_other, s.n_actions)])
+        assert p.shape[1] == s.n_actions and sorted(move) == list(range(s.n_actions))
+        assert torch.allclose(p, q[:, move], atol=1e-4)
+        assert torch.allclose(v, w, atol=1e-4)
 
 
 def test_empty_seats_have_no_chance():
-    net = CNet(2, 32).eval()
-    for players in (2, 3, 4):
-        x = np.stack([p for p, _ in positions(players)[:5]])
-        _, win = TorchEvaluator(net, CPU).fetch(TorchEvaluator(net, CPU).submit(x))
-        assert np.allclose(win.sum(1), 1, atol=1e-5) and np.all(win[:, players:] == 0)
+    for s in SPECS.values():
+        net = CNet(2, 32, s).eval()
+        for players in (2, 3, 4):
+            x = np.stack([p for p, _ in positions(players, game=s.name)[:5]])
+            _, win = TorchEvaluator(net, CPU).fetch(TorchEvaluator(net, CPU).submit(x))
+            assert np.allclose(win.sum(1), 1, atol=1e-5) and np.all(win[:, players:] == 0)
 
 
 def test_placement_uses_its_own_output():
-    net = CNet(2, 32).eval()
-    x = np.stack([p for p, _ in positions(2, every=1)[:30]])
-    with torch.no_grad():
-        before = net(torch.from_numpy(x))[0]
-        for w in list(net.setup_edge.parameters()) + list(net.setup_node.parameters()):
-            w += 1
-        after = net(torch.from_numpy(x))[0]
-    changed = (before != after).any(1).numpy()
-    assert changed[:8].all() and not changed[8:].any()  # two players, two settlements and roads each
+    for s in SPECS.values():
+        net = CNet(2, 32, s).eval()
+        x = np.stack([p for p, _ in positions(2, every=1, game=s.name)[:30]])
+        with torch.no_grad():
+            before = net(torch.from_numpy(x))[0]
+            for w in list(net.setup_edge.parameters()) + list(net.setup_node.parameters()):
+                w += 1
+            after = net(torch.from_numpy(x))[0]
+        changed = (before != after).any(1).numpy()
+        assert changed[:8].all() and not changed[8:].any()  # two players, two buildings and roads each
+
+
+def test_a_network_can_borrow_from_the_other_game():
+    base, ck = CNet(2, 32), CNet(2, 32, CK)
+    size = sum(p.numel() for p in base.blocks.parameters())
+    assert borrow(ck, base.state_dict()) > size
+    assert all(torch.equal(a, b) for a, b in zip(base.blocks.parameters(), ck.blocks.parameters()))
+
+
+def test_games_do_not_mix():
+    from czero.core import Pool
+    try:
+        Pool().set_state(0, Game(game="ck"))
+    except ValueError:
+        return
+    raise AssertionError("a base-game pool took a Cities & Knights position")
 
 
 def test_the_mac_gpu_agrees():
     if not torch.backends.mps.is_available() or os.environ.get("CZ_SKIP_GPU"):
         return
-    x = np.stack([p for pl in (2, 4) for p, _ in positions(pl)])
-    net = CNet(3, 48).eval()
-    a = TorchEvaluator(net, CPU)
-    p, v = a.fetch(a.submit(x))
-    b = TorchEvaluator(net.to("mps"), torch.device("mps"))
-    q, w = b.fetch(b.submit(x))
-    assert np.allclose(p, q, atol=2e-3) and np.allclose(v, w, atol=2e-3)
+    for s in SPECS.values():
+        x = np.stack([p for pl in (2, 4) for p, _ in positions(pl, game=s.name)])
+        net = CNet(3, 48, s).eval()
+        a = TorchEvaluator(net, CPU)
+        p, v = a.fetch(a.submit(x))
+        b = TorchEvaluator(net.to("mps"), torch.device("mps"))
+        q, w = b.fetch(b.submit(x))
+        assert np.allclose(p, q, atol=2e-3) and np.allclose(v, w, atol=2e-3)
 
 
 def test_match_is_fair():
     """The same bot on both sides of paired games must score close to even."""
-    for players in (2, 4):
-        r = match([], BOT_KINDS["greedy"], BOT_KINDS["random"], boards=20, players=players, sims=2)
+    for players, game in ((2, "base"), (4, "base"), (2, "ck"), (4, "ck")):
+        r = match([], BOT_KINDS["greedy"], BOT_KINDS["random"], boards=20, players=players, sims=2, game=game, target=TARGET[game])
         assert r["score"] > 0.95 and r["games"] == 20 * players
     a = match([UniformEvaluator(), UniformEvaluator()], 0, 1, boards=60, players=2, sims=8, max_turns=150)
     assert abs(a["score"] - 0.5) < 4 * max(a["error"], 0.02), a
@@ -120,12 +145,14 @@ def test_presets_for_more_players_trade_only_with_the_bank():
 
 
 def test_replay_keeps_the_newest(tmp):
-    r = Replay(10)
-    for i in range(7):
-        r.add(np.full((3, ENC_LEN), i), np.full((3, N_ACTIONS), i), np.full((3, PLAYERS), i))
-    r.save(tmp)
-    s = Replay(6)
-    assert s.load(tmp) and s.size == 6 and sorted(s.data["z"][:, 0]) == [5, 5, 5, 6, 6, 6]
+    for spec in SPECS.values():
+        r = Replay(10, spec)
+        for i in range(7):
+            r.add(*(np.full((3, n), i) for n in (spec.enc_len, spec.n_actions, PLAYERS)))
+        r.save(tmp)
+        s = Replay(6, spec)
+        assert s.load(tmp) and s.size == 6 and sorted(s.data["z"][:, 0]) == [5, 5, 5, 6, 6, 6]
+    assert not Replay(6, BASE).load(tmp)  # the other game's positions
 
 
 def test_learns_and_resumes(tmp):
@@ -145,6 +172,17 @@ def test_learns_and_resumes(tmp):
     train.main(["--preset", "4p", "--runs-dir", str(tmp), "--run", "u", "--device", "cpu", "--init", str(tmp / "t/latest.pt")]
                + args[8:] + ["--set", "iterations=1", "--set", "eval_every=0"])
     assert load_model(tmp / "u" / "latest.pt", CPU)[1]["players"] == 4
+    # Its blocks can start a Cities & Knights run, which then resumes by itself.
+    ck = ["--preset", "ck-2p-quick", "--runs-dir", str(tmp), "--run", "k", "--device", "cpu"]
+    train.main(ck + args[8:] + ["--init", str(tmp / "t/latest.pt"), "--set", "iterations=1", "--set", "eval_every=1"])
+    train.main(ck + ["--set", "iterations=2"])
+    net, cfg = load_model(tmp / "k" / "latest.pt", CPU)
+    assert net.spec is CK and (cfg["game"], cfg["target"], cfg["channels"]) == ("ck", 13, 16)
+    try:
+        train.main(["--preset", "ck-2p-quick", "--runs-dir", str(tmp), "--run", "t", "--device", "cpu"])
+    except SystemExit:
+        return
+    raise AssertionError("resumed a base-game run as Cities & Knights")
 
 
 if __name__ == "__main__":
