@@ -63,8 +63,9 @@ PRESETS = {
     "2p-quick": dict(blocks=3, channels=48, sims=48, fast_sims=12, games_per_pool=128, samples_per_iter=6_000,
                      min_buffer=6_000, buffer_size=60_000, eval_boards=50, eval_sims=32, eval_vs_past=0),
     "2p": dict(),
-    "3p": dict(players=3, eval_boards=40),
-    "4p": dict(players=4, eval_boards=30),
+    # Bank and harbor trades only at first. Add offers between players later with `--set offers=2`.
+    "3p": dict(players=3, offers=0, eval_boards=60, flat_margin=0.025),
+    "4p": dict(players=4, offers=0, eval_boards=50, flat_margin=0.02),
     "mixed": dict(players=0),
 }
 

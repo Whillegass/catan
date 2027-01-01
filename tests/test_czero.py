@@ -18,6 +18,7 @@ from czero.search import UniformEvaluator, match
 
 torch.manual_seed(0)
 CPU = torch.device("cpu")
+A_OFFER = 252  # first offer to other players, see core/src/game.rs
 
 
 def positions(players, seed=0, every=9):
@@ -102,6 +103,20 @@ def test_match_is_fair():
         assert r["score"] > 0.95 and r["games"] == 20 * players
     a = match([UniformEvaluator(), UniformEvaluator()], 0, 1, boards=60, players=2, sims=8, max_turns=150)
     assert abs(a["score"] - 0.5) < 4 * max(a["error"], 0.02), a
+
+
+def test_presets_for_more_players_trade_only_with_the_bank():
+    offers = range(A_OFFER, A_OFFER + 60)
+    for preset, players in (("3p", 3), ("4p", 4)):
+        cfg = load_config(preset)
+        assert cfg["players"] == players
+        for n, some in ((cfg["offers"], False), (2, True)):
+            g, seen, i = Game(players, offers=n, seed=5), False, 0
+            while g.winner < 0:
+                seen |= any(a in offers for a in g.legal())
+                g.apply(g.bot_move("greedy", i))
+                i += 1
+            assert seen == some, (preset, n)
 
 
 def test_replay_keeps_the_newest(tmp):
