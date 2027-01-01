@@ -19,5 +19,5 @@ jobs:
       - name: Rust tests (debug build, which also catches number overflow)
         run: rustup update stable && cargo test --manifest-path core/Cargo.toml
       - run: cargo build --release --manifest-path core/Cargo.toml
-      - run: ./core/target/release/cbench 4 200
+      - run: ./core/target/release/cbench 4 200 && ./core/target/release/cbench 4 200 ck
       - run: python tests/test_czero.py

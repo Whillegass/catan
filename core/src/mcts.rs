@@ -11,13 +11,92 @@
 //! what the player to act there knows (`State::info_key`), so a choice is always averaged over
 //! every guess and roll that player couldn't tell apart.
 
-use crate::bot;
-use crate::encode::ENC_LEN;
-use crate::game::*;
+use crate::game::{Chance, Rules, State, DRAW, PLAYERS};
 use crate::rng::Rng;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+/// What the search needs from a game. Both the base game and Cities & Knights provide it.
+pub trait Position: Copy + Send + Sync {
+    const N_ACTIONS: usize;
+    const ENC_LEN: usize;
+    /// A new game on a random board.
+    fn deal(rules: Rules, rng: &mut Rng) -> Self;
+    fn rules(&self) -> &Rules;
+    /// Who decides now.
+    fn actor(&self) -> usize;
+    /// Whose turn it is.
+    fn cur(&self) -> usize;
+    fn turn(&self) -> usize;
+    /// Winning seat, or `ONGOING` or `DRAW`.
+    fn winner(&self) -> i8;
+    fn points(&self, p: usize) -> u8;
+    fn legal(&self, out: &mut Vec<u16>);
+    fn apply(&mut self, a: u16, ch: &mut Chance);
+    /// The network's input: the position as the player to act sees it.
+    fn encode(&self, out: &mut [f32]);
+    /// Fingerprint of everything the player to act knows.
+    fn info_key(&self) -> u64;
+    /// A full state that player o could be in, with the cards o can't see dealt at random.
+    fn guess_hidden(&self, o: usize, rng: &mut Rng) -> Self;
+    fn bot_move(&self, kind: u8, rng: &mut Rng) -> u16;
+
+    fn np(&self) -> usize {
+        self.rules().players as usize
+    }
+    fn is_terminal(&self) -> bool {
+        self.winner() != crate::game::ONGOING
+    }
+    /// The seat `k` places after the player to act.
+    fn seat(&self, k: usize) -> usize {
+        (self.actor() + k) % self.np()
+    }
+}
+
+impl Position for State {
+    const N_ACTIONS: usize = crate::game::N_ACTIONS;
+    const ENC_LEN: usize = crate::encode::ENC_LEN;
+    fn deal(rules: Rules, rng: &mut Rng) -> State {
+        State::new(rules, rng)
+    }
+    fn rules(&self) -> &Rules {
+        &self.rules
+    }
+    fn actor(&self) -> usize {
+        self.actor as usize
+    }
+    fn cur(&self) -> usize {
+        self.cur as usize
+    }
+    fn turn(&self) -> usize {
+        self.turn as usize
+    }
+    fn winner(&self) -> i8 {
+        self.winner
+    }
+    fn points(&self, p: usize) -> u8 {
+        State::points(self, p)
+    }
+    fn legal(&self, out: &mut Vec<u16>) {
+        State::legal(self, out)
+    }
+    fn apply(&mut self, a: u16, ch: &mut Chance) {
+        State::apply(self, a, ch)
+    }
+    fn encode(&self, out: &mut [f32]) {
+        State::encode(self, out)
+    }
+    fn info_key(&self) -> u64 {
+        State::info_key(self)
+    }
+    fn guess_hidden(&self, o: usize, rng: &mut Rng) -> State {
+        State::guess_hidden(self, o, rng)
+    }
+    fn bot_move(&self, kind: u8, rng: &mut Rng) -> u16 {
+        crate::bot::bot_move(kind, self, rng)
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -127,9 +206,9 @@ struct Lesson {
     estimate: Option<[f32; PLAYERS]>,
 }
 
-struct Slot {
+struct Slot<G> {
     id: u32,
-    state: State,
+    state: G,
     chance: Chance,
     tree: Tree,
     /// The previous search of this game, kept only for its network answers.
@@ -140,7 +219,7 @@ struct Slot {
     /// This search is a long one that will be recorded.
     full: bool,
     path: Vec<Step>,
-    leaf: State,
+    leaf: G,
     leaf_key: u64,
     pending: bool,
     ready: bool,
@@ -156,7 +235,7 @@ struct Slot {
     priors: Vec<f32>,
 }
 
-fn new_game(cfg: &PoolConfig, seed: u64) -> (State, Chance) {
+fn new_game<G: Position>(cfg: &PoolConfig, seed: u64) -> (G, Chance) {
     let mut rng = Rng::new(seed);
     let players = if cfg.players == 0 { 2 + rng.below(3) as u8 } else { cfg.players as u8 };
     let rules = Rules {
@@ -165,13 +244,13 @@ fn new_game(cfg: &PoolConfig, seed: u64) -> (State, Chance) {
         max_turns: cfg.max_turns as u16,
         offers: if players > 2 { cfg.offers as u8 } else { 0 },
     };
-    (State::new(rules, &mut rng), Chance::new(seed))
+    (G::deal(rules, &mut rng), Chance::new(seed))
 }
 
-impl Slot {
-    fn new(cfg: &PoolConfig, id: usize, seed: u64, active: bool) -> Slot {
+impl<G: Position> Slot<G> {
+    fn new(cfg: &PoolConfig, id: usize, seed: u64, active: bool) -> Slot<G> {
         let mut rng = Rng::new(seed);
-        let (state, chance) = new_game(cfg, rng.next_u64());
+        let (state, chance): (G, Chance) = new_game(cfg, rng.next_u64());
         let mut s = Slot {
             id: id as u32,
             state,
@@ -211,7 +290,7 @@ impl Slot {
         self.full = cfg.full_frac >= 1.0 || self.rng.f64() < cfg.full_frac as f64;
     }
 
-    fn start(&mut self, cfg: &PoolConfig, state: State, chance: Chance) {
+    fn start(&mut self, cfg: &PoolConfig, state: G, chance: Chance) {
         self.state = state;
         self.chance = chance;
         self.choices = 0;
@@ -242,7 +321,7 @@ impl Slot {
                 self.finish_game(cfg, started);
                 continue;
             }
-            let kind = self.kinds[self.state.actor as usize];
+            let kind = self.kinds[self.state.actor()];
             if kind >= 100 {
                 let a = self.bot_choice(cfg, kind);
                 self.play(cfg, a);
@@ -278,7 +357,7 @@ impl Slot {
     }
 
     fn bot_choice(&mut self, cfg: &PoolConfig, kind: u8) -> u16 {
-        let a = bot::bot_move(kind, &self.state, &mut self.rng);
+        let a = self.state.bot_move(kind, &mut self.rng);
         if cfg.record_samples == 0 && cfg.bot_random <= 0.0 {
             return a;
         }
@@ -287,7 +366,7 @@ impl Slot {
             return a;
         }
         if cfg.record_samples != 0 && self.full {
-            let mut pi = vec![-1.0; N_ACTIONS];
+            let mut pi = vec![-1.0; G::N_ACTIONS];
             self.legal.iter().for_each(|&x| pi[x as usize] = 0.0);
             pi[a as usize] = 1.0;
             self.record(pi, None);
@@ -296,16 +375,16 @@ impl Slot {
     }
 
     fn record(&mut self, pi: Vec<f32>, estimate: Option<[f32; PLAYERS]>) {
-        let mut enc = vec![0.0; ENC_LEN];
+        let mut enc = vec![0.0; G::ENC_LEN];
         self.state.encode(&mut enc);
-        self.history.push(Lesson { enc, pi, actor: self.state.actor, estimate });
+        self.history.push(Lesson { enc, pi, actor: self.state.actor() as u8, estimate });
     }
 
     /// One simulation. Returns true if it reached a new position (now in `leaf`), or false if it
     /// ran to the end of the game, whose result is already passed up.
     fn descend(&mut self, cfg: &PoolConfig) -> bool {
         self.path.clear();
-        let mut s = self.state.guess_hidden(self.state.actor as usize, &mut self.rng);
+        let mut s = self.state.guess_hidden(self.state.actor(), &mut self.rng);
         // Fresh dice and draws for every simulation.
         let mut chance = Chance::new(self.rng.next_u64());
         loop {
@@ -327,7 +406,7 @@ impl Slot {
             };
             let node = &self.tree.nodes[ni as usize];
             let explore = cfg.cpuct * (node.n.max(1) as f32).sqrt();
-            let fpu = node.value[s.actor as usize] - cfg.fpu_reduction;
+            let fpu = node.value[s.actor()] - cfg.fpu_reduction;
             let (mut best, mut pick) = (f32::NEG_INFINITY, 0);
             for (i, e) in self.tree.edges_of(ni as usize).iter().enumerate() {
                 let q = if e.n > 0 { e.w / e.n as f32 } else { fpu };
@@ -337,7 +416,7 @@ impl Slot {
                 }
             }
             let ei = node.edge_start + pick as u32;
-            self.path.push(Step { node: ni, edge: ei, actor: s.actor });
+            self.path.push(Step { node: ni, edge: ei, actor: s.actor() as u8 });
             s.apply(self.tree.edges[ei as usize].action, &mut chance);
         }
     }
@@ -426,13 +505,13 @@ impl Slot {
             edges.iter().max_by(|a, b| (a.n, a.prior).partial_cmp(&(b.n, b.prior)).unwrap()).unwrap().action
         };
         if cfg.record_samples != 0 && self.full {
-            let mut pi = vec![-1.0; N_ACTIONS];
+            let mut pi = vec![-1.0; G::N_ACTIONS];
             for e in edges {
                 pi[e.action as usize] = share(e);
             }
             // The search's estimate for the player to act; the others share the rest in the
             // proportions the network gave them.
-            let me = self.state.actor as usize;
+            let me = self.state.actor();
             let q = edges.iter().map(|e| e.w).sum::<f32>() / total as f32;
             let net = self.tree.nodes[0].value;
             let np = self.state.np();
@@ -477,7 +556,7 @@ impl Slot {
             r[p] = if p < np { self.kinds[p] as i32 } else { -1 };
             r[7 + p] = if p < np { s.points(p) as i32 } else { 0 };
         }
-        (r[4], r[5], r[6]) = (s.winner as i32, s.turn as i32, np as i32);
+        (r[4], r[5], r[6]) = (s.winner() as i32, s.turn() as i32, np as i32);
         (r[11], r[12]) = (self.choices as i32, self.id as i32);
         self.out_results.push(r);
         let k = started.fetch_add(1, Ordering::SeqCst);
@@ -502,22 +581,22 @@ impl Slot {
             w += e.w;
             n += e.n as f32;
         }
-        if n > 0.0 { w / n } else { self.tree.nodes[0].value[self.state.actor as usize] }
+        if n > 0.0 { w / n } else { self.tree.nodes[0].value[self.state.actor()] }
     }
 }
 
 /// Each seat's share of a finished game: 1 for the winner, or an even split if undecided.
-fn result(s: &State) -> [f32; PLAYERS] {
-    std::array::from_fn(|p| match s.winner {
+fn result<G: Position>(s: &G) -> [f32; PLAYERS] {
+    std::array::from_fn(|p| match s.winner() {
         _ if p >= s.np() => 0.0,
         DRAW => 1.0 / s.np() as f32,
         w => (w as usize == p) as u8 as f32,
     })
 }
 
-pub struct Pool {
+pub struct Pool<G = State> {
     pub cfg: PoolConfig,
-    slots: Vec<Slot>,
+    slots: Vec<Slot<G>>,
     samples: VecDeque<Sample>,
     results: VecDeque<[i32; RESULT_LEN]>,
     started: AtomicU64,
@@ -546,8 +625,8 @@ fn each<T: Send>(items: Vec<T>, threads: usize, f: impl Fn(T) + Sync) {
     });
 }
 
-impl Pool {
-    pub fn new(cfg: PoolConfig) -> Pool {
+impl<G: Position> Pool<G> {
+    pub fn new(cfg: PoolConfig) -> Pool<G> {
         assert!(cfg.players == 0 || (2..=4).contains(&cfg.players), "2 to 4 players, or 0 to mix them");
         let g = cfg.n_games.max(1) as usize;
         let active = |i: usize| cfg.max_games == 0 || i < cfg.max_games as usize;
@@ -567,6 +646,14 @@ impl Pool {
         }
     }
 
+    pub fn enc_len(&self) -> usize {
+        G::ENC_LEN
+    }
+
+    pub fn n_actions(&self) -> usize {
+        G::N_ACTIONS
+    }
+
     pub fn n_games(&self) -> usize {
         self.slots.len()
     }
@@ -578,8 +665,8 @@ impl Pool {
     /// Fill `enc` [G * ENC_LEN], `needs` [G], `net` [G]. Returns how many positions need the network.
     pub fn select(&mut self, enc: &mut [f32], needs: &mut [u8], net: &mut [u8]) -> u32 {
         let (cfg, nt, started) = (self.cfg, self.threads(), &self.started);
-        let items = self.slots.iter_mut().zip(enc.chunks_mut(ENC_LEN)).zip(needs.iter_mut().zip(net.iter_mut())).collect();
-        each(items, nt, |((s, e), (nd, nk)): ((&mut Slot, &mut [f32]), (&mut u8, &mut u8))| {
+        let items = self.slots.iter_mut().zip(enc.chunks_mut(G::ENC_LEN)).zip(needs.iter_mut().zip(net.iter_mut())).collect();
+        each(items, nt, |((s, e), (nd, nk)): ((&mut Slot<G>, &mut [f32]), (&mut u8, &mut u8))| {
             let (b, k) = s.select(&cfg, e, started);
             (*nd, *nk) = (b as u8, k);
         });
@@ -594,8 +681,8 @@ impl Pool {
     /// `policy` [G * N_ACTIONS] logits, `value` [G * 4] win chances counted from the player to act.
     pub fn backup(&mut self, policy: &[f32], value: &[f32]) {
         let (cfg, nt) = (self.cfg, self.threads());
-        let items = self.slots.iter_mut().zip(policy.chunks(N_ACTIONS)).zip(value.chunks(PLAYERS)).collect();
-        each(items, nt, |((s, p), v): ((&mut Slot, &[f32]), &[f32])| s.expand_and_backup(&cfg, p, v));
+        let items = self.slots.iter_mut().zip(policy.chunks(G::N_ACTIONS)).zip(value.chunks(PLAYERS)).collect();
+        each(items, nt, |((s, p), v): ((&mut Slot<G>, &[f32]), &[f32])| s.expand_and_backup(&cfg, p, v));
     }
 
     pub fn num_samples(&self) -> usize {
@@ -605,8 +692,8 @@ impl Pool {
     pub fn take_samples(&mut self, enc: &mut [f32], pi: &mut [f32], z: &mut [f32], max: usize) -> usize {
         let k = max.min(self.samples.len());
         for (i, s) in self.samples.drain(..k).enumerate() {
-            enc[i * ENC_LEN..(i + 1) * ENC_LEN].copy_from_slice(&s.enc);
-            pi[i * N_ACTIONS..(i + 1) * N_ACTIONS].copy_from_slice(&s.pi);
+            enc[i * G::ENC_LEN..(i + 1) * G::ENC_LEN].copy_from_slice(&s.enc);
+            pi[i * G::N_ACTIONS..(i + 1) * G::N_ACTIONS].copy_from_slice(&s.pi);
             z[i * PLAYERS..(i + 1) * PLAYERS].copy_from_slice(&s.z);
         }
         k
@@ -646,7 +733,7 @@ impl Pool {
     }
 
     /// Search this position next (for analysis).
-    pub fn set_state(&mut self, g: usize, state: &State) {
+    pub fn set_state(&mut self, g: usize, state: &G) {
         let cfg = self.cfg;
         let s = &mut self.slots[g];
         let chance = Chance::new(s.rng.next_u64());

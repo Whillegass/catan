@@ -784,34 +784,44 @@ impl State {
         for p in 0..self.np() {
             self.road_len[p] = self.longest_path(p);
         }
-        let max = *self.road_len.iter().max().unwrap();
-        let mut at_max = (0..self.np()).filter(|&p| self.road_len[p] == max);
-        let (first, second) = (at_max.next(), at_max.next());
-        self.longest = if max < 5 {
-            NONE8
-        } else if self.longest != NONE8 && self.road_len[self.longest as usize] == max {
-            self.longest // a tie leaves the card where it is
-        } else if second.is_none() {
-            first.unwrap() as u8
-        } else {
-            NONE8
-        };
+        self.longest = longest_holder(&self.road_len[..self.np()], self.longest);
     }
 
     /// Length of p's longest path that uses no road twice and doesn't pass through another
     /// player's building.
     pub fn longest_path(&self, p: usize) -> u8 {
-        fn go(at: usize, left: u128, blocked: u64) -> u8 {
-            let mut best = 0;
-            for e in bits128(TOPO.node_edge_mask[at] & left) {
-                let to = (TOPO.edge_mask[e] & !(1 << at)).trailing_zeros() as usize;
-                let rest = if blocked >> to & 1 == 1 { 0 } else { go(to, left & !(1 << e), blocked) };
-                best = best.max(1 + rest);
-            }
-            best
-        }
-        let blocked = self.all_buildings() & !self.buildings(p);
-        let ends = bits128(self.road[p]).fold(0u64, |m, e| m | TOPO.edge_mask[e]);
-        bits64(ends).map(|n| go(n, self.road[p], blocked)).max().unwrap_or(0)
+        longest_path(self.road[p], self.all_buildings() & !self.buildings(p))
     }
+}
+
+/// Who holds the longest road card, given everyone's road lengths and who had it before.
+pub fn longest_holder(road_len: &[u8], holder: u8) -> u8 {
+    let max = *road_len.iter().max().unwrap();
+    let mut at_max = (0..road_len.len()).filter(|&p| road_len[p] == max);
+    let (first, second) = (at_max.next(), at_max.next());
+    if max < 5 {
+        NONE8
+    } else if holder != NONE8 && road_len[holder as usize] == max {
+        holder // a tie leaves the card where it is
+    } else if second.is_none() {
+        first.unwrap() as u8
+    } else {
+        NONE8
+    }
+}
+
+/// Length of the longest path along `roads` that uses none twice and doesn't pass through a
+/// `blocked` corner.
+pub fn longest_path(roads: u128, blocked: u64) -> u8 {
+    fn go(at: usize, left: u128, blocked: u64) -> u8 {
+        let mut best = 0;
+        for e in bits128(TOPO.node_edge_mask[at] & left) {
+            let to = (TOPO.edge_mask[e] & !(1 << at)).trailing_zeros() as usize;
+            let rest = if blocked >> to & 1 == 1 { 0 } else { go(to, left & !(1 << e), blocked) };
+            best = best.max(1 + rest);
+        }
+        best
+    }
+    let ends = bits128(roads).fold(0u64, |m, e| m | TOPO.edge_mask[e]);
+    bits64(ends).map(|n| go(n, roads, blocked)).max().unwrap_or(0)
 }

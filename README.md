@@ -1,14 +1,15 @@
 # catan
 
-A computer player for **Catan** that learns by playing itself: a Rust game and tree search, driven by
+A computer player for **Catan**, with or without the **Cities & Knights** expansion, that learns by playing itself: a Rust game and tree search, driven by
 a PyTorch network. It is built like [quoridor-zero](https://github.com/Whillegass/quoridor-zero), with
 changes for dice, hidden cards and more than two players.
 
 ```
 core/      Rust (no dependencies): rules, what each player can know, batched search, baseline bots
+           (Cities & Knights has its own rules in core/src/ck)
 czero/     Python: bindings, network, self-play, training, scoring, benchmark
 tests/     Python tests; the Rust tests are in core/tests
-RULES.md   The exact rules played and where they come from
+RULES.md   The exact rules played and where they come from; RULES-CK.md does the same for Cities & Knights
 ```
 
 ## How it works
@@ -33,6 +34,21 @@ RULES.md   The exact rules played and where they come from
   a minute or so (`bot_positions=0` starts from nothing instead). After that it only plays itself. A quarter of the moves get a full search and are learned from. The rest get a quick one,
   to finish more games. The win target mixes in some of the search's own estimate, because one game's
   result depends a lot on the dice.
+
+## Cities & Knights
+
+The expansion is a second game rather than an option of the first, because most of what the network sees and
+may do is different: 985 moves instead of 318, eight kinds of card, 25 kinds of progress card, knights and
+barbarians. Both games share the board, search, network design, training and scoring. A network
+plays one game only, but a new one can start from the other's blocks, which know how the board connects:
+
+```bash
+.venv/bin/python -m czero.train --preset ck-2p                            # from nothing
+.venv/bin/python -m czero.train --preset ck-2p --init runs/2p/latest.pt   # with the base game's blocks
+```
+
+Presets: `ck-2p-quick`, `ck-2p`, `ck-3p` and `ck-4p`. Everything below works the same for them. Positions
+take twice the memory: a full buffer is about 2.8 GB.
 
 ## Set-up (Mac)
 
@@ -89,4 +105,5 @@ thing it can build. It wins every game against random moves.
 ```bash
 .venv/bin/python -m czero.bench                                      # network and self-play
 cargo run --release --manifest-path core/Cargo.toml --bin cbench -- 4  # game rules only, 4 players
+cargo run --release --manifest-path core/Cargo.toml --bin cbench -- 4 600 ck  # the same for Cities & Knights
 ```

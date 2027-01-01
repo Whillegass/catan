@@ -5,13 +5,13 @@ from pathlib import Path
 
 import numpy as np
 
-from .core import ENC_LEN, N_ACTIONS, PLAYERS
+from .core import BASE, PLAYERS, Spec
 
 
 class Replay:
-    def __init__(self, capacity: int):
-        self.cap = int(capacity)
-        self.data = dict(x=np.zeros((self.cap, ENC_LEN), np.float16), pi=np.zeros((self.cap, N_ACTIONS), np.float16),
+    def __init__(self, capacity: int, spec: Spec = BASE):
+        self.cap, self.spec = int(capacity), spec
+        self.data = dict(x=np.zeros((self.cap, spec.enc_len), np.float16), pi=np.zeros((self.cap, spec.n_actions), np.float16),
                          z=np.zeros((self.cap, PLAYERS), np.float32))
         self.size = self.ptr = 0
 
@@ -42,7 +42,7 @@ class Replay:
             return False
         with np.load(f) as z:
             x, pi, v = z["x"], z["pi"], z["z"]
-            if x.shape[1] != ENC_LEN or pi.shape[1] != N_ACTIONS:
+            if x.shape[1] != self.spec.enc_len or pi.shape[1] != self.spec.n_actions:
                 return False
             order = (int(z["ptr"]) + np.arange(len(x))) % max(len(x), 1)  # oldest first
             x, pi, v = x[order], pi[order], v[order]

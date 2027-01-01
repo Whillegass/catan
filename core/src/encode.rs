@@ -15,23 +15,23 @@ pub const PLAYER_F: usize = 45;
 pub const GLOBAL_F: usize = 43;
 pub const ENC_LEN: usize = TILES * TILE_F + NODES * NODE_F + EDGES * EDGE_F + PLAYERS * PLAYER_F + GLOBAL_F;
 
-struct Writer<'a> {
-    out: &'a mut [f32],
-    at: usize,
+pub(crate) struct Writer<'a> {
+    pub out: &'a mut [f32],
+    pub at: usize,
 }
 
 impl Writer<'_> {
-    fn put(&mut self, v: f32) {
+    pub fn put(&mut self, v: f32) {
         self.out[self.at] = v;
         self.at += 1;
     }
-    fn flag(&mut self, b: bool) {
+    pub fn flag(&mut self, b: bool) {
         self.put(b as u8 as f32);
     }
-    fn one_hot(&mut self, i: usize, n: usize) {
+    pub fn one_hot(&mut self, i: usize, n: usize) {
         (0..n).for_each(|k| self.flag(k == i));
     }
-    fn counts(&mut self, c: &[u8], scale: f32) {
+    pub fn counts(&mut self, c: &[u8], scale: f32) {
         c.iter().for_each(|&x| self.put(x as f32 / scale));
     }
 }
@@ -254,15 +254,15 @@ impl State {
     }
 }
 
-struct Hash(u64);
+pub(crate) struct Hash(pub u64);
 
 impl Hash {
-    fn add(&mut self, x: u64) {
+    pub fn add(&mut self, x: u64) {
         let mut z = (self.0 ^ x).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         self.0 = z ^ (z >> 31);
     }
-    fn bytes(&mut self, b: &[u8]) {
+    pub fn bytes(&mut self, b: &[u8]) {
         for c in b.chunks(8) {
             let mut w = [0u8; 8];
             w[..c.len()].copy_from_slice(c);
