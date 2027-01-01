@@ -34,7 +34,10 @@ COMMON = dict(
     batch_size=256,
     buffer_size=300_000,  # about 4.7 KB per position
     min_buffer=16_000,
-    train_ratio=4.0,  # each new position is trained on about this many times
+    # Positions of one game all share its result, so a network that studies them often learns the results
+    # by heart. These two keep that in check; watch value_loss_new against value_loss.
+    train_ratio=1.5,  # each new position is trained on about this many times
+    value_weight=0.25,  # weight of the win chance in the loss; the moves count 1
     lr=1e-3,
     auto_lr=1,  # cut lr to a third when the last `flat_evals` scores against older versions go flat
     min_lr=1e-4,

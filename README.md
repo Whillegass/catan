@@ -61,7 +61,9 @@ after that long. To start a 3-player run from a 2-player network:
 .venv/bin/python -m czero.train --preset 3p --init runs/2p/latest.pt
 ```
 
-Progress goes to `runs/<run>/metrics.csv`. When scores against older versions stay flat, the learning
+Progress goes to `runs/<run>/metrics.csv`. If `value_loss` falls well below
+`value_loss_new` (the same loss on games not studied yet), the network is learning results by heart
+instead of learning to judge positions. Lower `train_ratio` or `value_weight` if so. When scores against older versions stay flat, the learning
 rate is cut to a third and the network from before the cut is kept (`auto_lr=0` turns this off).
 
 ## Scoring
